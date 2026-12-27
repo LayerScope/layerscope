@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "layerscope"
+version = "0.1.0"
+description = "Reproducible PyTorch analysis library for studying how input perturbations change neural representations."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Furkan Mumcu" },
+    { name = "Yasin Yilmaz" },
+]
+keywords = [
+    "pytorch",
+    "adversarial-robustness",
+    "interpretability",
+    "neural-networks",
+    "representation-analysis",
+    "path-attribution",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+examples = [
+    "torchvision>=0.15",
+    "timm>=0.9",
+    "pillow>=9.0",
+    "scikit-learn>=1.3",
+]
+pdf = [
+    "cairosvg>=2.7",
+]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+layerscope = "layerscope.cli:main"
+
+[project.urls]
+Homepage = "https://layerscope.github.io/"
+Documentation = "https://layerscope.github.io/docs/"
+Repository = "https://github.com/LayerScope/layerscope"
+Issues = "https://github.com/LayerScope/layerscope/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+layerscope = ["_assets/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
