@@ -310,3 +310,341 @@ def test_attribution_export_json_and_cut_conservation_svg(engine: str, tmp_path:
     assert fig.engine == engine
     _parse_svg(fig.to_svg())
     assert "ResidualCNN" in fig.to_svg()
+
+
+def test_inplace_relu_and_iadd_residual_exact_conservation():
+    """Verify torchvision-style inplace ReLU and += residual additions preserve exact cut conservation."""
+    torch.manual_seed(11)
+
+    class InplaceResBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv1 = nn.Conv2d(3, 6, 3, padding=1)
+            self.bn1 = nn.BatchNorm2d(6)
+            self.relu = nn.ReLU(inplace=True)
+            self.conv2 = nn.Conv2d(6, 6, 3, padding=1)
+            self.bn2 = nn.BatchNorm2d(6)
+            self.skip = nn.Conv2d(3, 6, 1)
+            self.pool = nn.AdaptiveAvgPool2d((1, 1))
+            self.fc = nn.Linear(6, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            identity = self.skip(x)
+            out = self.relu(self.bn1(self.conv1(x)))
+            out = self.bn2(self.conv2(out))
+            out += identity
+            out = self.relu(out)
+            return self.fc(torch.flatten(self.pool(out), 1))
+
+    net = InplaceResBlock().eval()
+    x = torch.randn(1, 3, 8, 8)
+    xp = x + 0.15 * torch.randn_like(x)
+    res = ls.attribute_paths(net, x, xp, target_class=2, compute_strongest_path=False)
+    assert res.all_cuts_conserved
+    assert res.max_cut_abs_error < 1e-12
+
+
+def test_cls_token_expand_and_slice_exact_conservation():
+    """Verify ViT-style class_token.expand, shape assertions, and CLS slicing preserve cut conservation."""
+    torch.manual_seed(13)
+
+    class MiniViT(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Conv2d(3, 8, kernel_size=4, stride=4)
+            self.cls = nn.Parameter(torch.randn(1, 1, 8))
+            self.enc = nn.TransformerEncoderLayer(
+                d_model=8, nhead=2, dim_feedforward=16, dropout=0.0, activation="gelu", batch_first=True
+            )
+            self.ln = nn.LayerNorm(8)
+            self.head = nn.Linear(8, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            n, _c, h, w = x.shape
+            torch._assert(h == 8, "height mismatch")
+            torch._assert(w == 8, "width mismatch")
+            tokens = self.proj(x).reshape(n, 8, -1).permute(0, 2, 1)
+            cls_tok = self.cls.expand(n, -1, -1)
+            seq = torch.cat([cls_tok, tokens], dim=1)
+            seq = self.ln(self.enc(seq))
+            return self.head(seq[:, 0])
+
+    net = MiniViT().eval()
+    x = torch.randn(1, 3, 8, 8)
+    xp = x + 0.15 * torch.randn_like(x)
+    res = ls.attribute_paths(net, x, xp, target_class=1, compute_strongest_path=False)
+    assert res.all_cuts_conserved
+    assert res.max_cut_abs_error < 1e-10
+
+
+def test_inplace_conv_bn_relu_matches_out_of_place_and_preserves_caller():
+    """Verify inplace Conv-BN-ReLU matches out-of-place control identically and leaves caller untouched."""
+    import copy
+
+    torch.manual_seed(17)
+    net = nn.Sequential(
+        nn.Conv2d(3, 6, 3, padding=1),
+        nn.BatchNorm2d(6),
+        nn.ReLU(inplace=True),
+        nn.AdaptiveAvgPool2d((1, 1)),
+        nn.Flatten(),
+        nn.Linear(6, 4),
+    ).eval()
+    ctrl = copy.deepcopy(net)
+    ctrl[2].inplace = False
+
+    x = torch.randn(1, 3, 8, 8)
+    xp = x + 0.2 * torch.randn_like(x)
+    x_orig = x.clone()
+    xp_orig = xp.clone()
+
+    res = ls.attribute_paths(net, x, xp, compute_strongest_path=False)
+    res_ctrl = ls.attribute_paths(ctrl, x, xp, compute_strongest_path=False)
+
+    # Caller model flags, state, dtype, and inputs must remain untouched
+    assert net[2].inplace is True
+    assert not net.training
+    assert next(net.parameters()).dtype == torch.float32
+    assert torch.equal(x, x_orig) and torch.equal(xp, xp_orig)
+
+    # Must match out-of-place control identically
+    assert res.all_cuts_conserved and res.max_cut_abs_error < 1e-13
+    assert res.target_class == res_ctrl.target_class
+    assert abs(res.clean_logit - res_ctrl.clean_logit) < 1e-14
+    assert abs(res.perturbed_logit - res_ctrl.perturbed_logit) < 1e-14
+    assert abs(res.logit_delta) > 1e-4
+    np.testing.assert_allclose(res.input_attribution, res_ctrl.input_attribution, rtol=1e-12, atol=1e-13)
+    assert res.edge_contributions.keys() == res_ctrl.edge_contributions.keys()
+    for edge, val in res.edge_contributions.items():
+        assert abs(val - res_ctrl.edge_contributions[edge]) < 1e-13
+
+
+def test_aliased_inplace_mutations_are_rejected():
+    """Aliased in-place ReLU, F.relu(inplace=True), add_, and aliased += must all be rejected cleanly."""
+    class AliasedInplaceReLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(4, 4)
+            self.relu = nn.ReLU(inplace=True)
+            self.fc2 = nn.Linear(4, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc1(x)
+            out = self.relu(h)  # mutates h in-place
+            return self.fc2(out + h)  # reads h AFTER mutation
+
+    class AliasedFunctionalInplaceReLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(4, 4)
+            self.fc2 = nn.Linear(4, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc1(x)
+            out = torch.nn.functional.relu(h, inplace=True)
+            return self.fc2(out + h)
+
+    class InplaceAddMethod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(4, 4)
+            self.fc2 = nn.Linear(4, 4)
+            self.head = nn.Linear(4, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc1(x)
+            y = self.fc2(x)
+            h.add_(y)
+            return self.head(h)
+
+    class AliasedInplacePlusEquals(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(4, 4)
+            self.fc2 = nn.Linear(4, 4)
+            self.head = nn.Linear(4, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc1(x)
+            y = self.fc2(x)
+            out = h
+            out += y  # torch.fx traces += as operator.add, diverging from eager when h is aliased!
+            return self.head(out + h)
+
+    torch.manual_seed(31)
+    x = torch.randn(1, 4)
+    xp = x + 0.1 * torch.randn_like(x)
+
+    # Statically rejected during check_attribution_support
+    for cls in (AliasedInplaceReLU, AliasedFunctionalInplaceReLU, InplaceAddMethod):
+        m = cls().eval()
+        rep, _ = ls.check_attribution_support(m)
+        assert not rep.supported
+        with pytest.raises(ls.UnsupportedOperationError):
+            ls.attribute_paths(m, x, xp, compute_strongest_path=False)
+        if hasattr(m, "relu"):
+            assert m.relu.inplace is True
+
+    # Aliased += is caught by forward-equivalence guard against eager execution
+    m_pe = AliasedInplacePlusEquals().eval()
+    with pytest.raises(ls.UnsupportedOperationError, match="diverged from unmodified eager forward"):
+        ls.attribute_paths(m_pe, x, xp, compute_strongest_path=False)
+
+
+def test_tensor_comparisons_and_floordiv_are_rejected_while_shape_checks_pass():
+    """eq/floordiv/_assert on changing tensor values must be rejected; static shape checks pass."""
+    class TensorEqNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(4, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            mask = (x == 0).to(x.dtype)
+            return self.fc(x + mask)
+
+    class TensorFloorDivNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(4, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x // 2)
+
+    for cls in (TensorEqNet, TensorFloorDivNet):
+        m = cls().eval()
+        rep, _ = ls.check_attribution_support(m)
+        assert not rep.supported
+        assert any("rather than static shape metadata" in op.reason for op in rep.unsupported_ops)
+
+
+def test_changing_tensor_expand_exact_broadcast_adjoint():
+    """Verify Tensor.expand on a changing tensor sums adjoints back over broadcast dims exactly."""
+    torch.manual_seed(23)
+
+    class ExpandChangingNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(4, 5)
+            self.proj = nn.Linear(5, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc1(x).unsqueeze(1).expand(-1, 3, -1)  # broadcast dim 1 from 1 -> 3
+            return self.proj(h).mean(dim=1)
+
+    net = ExpandChangingNet().eval()
+    x = torch.randn(1, 4)
+    xp = x + 0.25 * torch.randn_like(x)
+    # Note: unsqueeze isn't needed if we use reshape(1, 1, 5)
+    class ExpandReshapeNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(4, 5)
+            self.w = nn.Parameter(torch.randn(1, 3, 5))
+            self.proj = nn.Linear(5, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc1(x).reshape(1, 1, 5).expand(1, 3, 5)
+            return self.proj((h * self.w).sum(dim=1))
+
+    net = ExpandReshapeNet().eval()
+    res = ls.attribute_paths(net, x, xp, compute_strongest_path=False)
+    assert res.all_cuts_conserved
+    assert abs(res.logit_delta) > 1e-4
+    assert res.max_cut_abs_error < 1e-13
+
+
+def test_stock_torchvision_resnet18_and_vit_b_16_conservation():
+    """Verify stock eval-mode torchvision ResNet-18 and ViT-B/16 pass conservation with untouched caller."""
+    tv_models = pytest.importorskip("torchvision.models")
+    import copy
+
+    torch.manual_seed(76)
+    x = torch.rand(1, 3, 224, 224)
+    xp = (x + (4.0 / 255.0) * torch.randn_like(x).sign()).clamp(0.0, 1.0)
+
+    # Stock ResNet-18 with default inplace=True ReLUs
+    rn = tv_models.resnet18(weights=None).eval()
+    rn_ctrl = copy.deepcopy(rn)
+    for m in rn_ctrl.modules():
+        if isinstance(m, nn.ReLU):
+            m.inplace = False
+    flags_before = [m.inplace for m in rn.modules() if isinstance(m, nn.ReLU)]
+    assert all(flags_before)
+
+    res_rn = ls.attribute_paths(rn, x, xp, compute_strongest_path=False)
+    res_rn_ctrl = ls.attribute_paths(rn_ctrl, x, xp, compute_strongest_path=False)
+    assert [m.inplace for m in rn.modules() if isinstance(m, nn.ReLU)] == flags_before
+    assert res_rn.all_cuts_conserved
+    assert abs(res_rn.logit_delta) > 1e-5
+    assert res_rn.max_cut_abs_error < 1e-13
+    assert abs(res_rn.clean_logit - res_rn_ctrl.clean_logit) < 1e-14
+    assert abs(res_rn.perturbed_logit - res_rn_ctrl.perturbed_logit) < 1e-14
+    np.testing.assert_allclose(res_rn.input_attribution, res_rn_ctrl.input_attribution, rtol=1e-11, atol=1e-13)
+
+    # Stock ViT-B/16 with non-zero classifier head
+    vit = tv_models.vit_b_16(weights=None).eval()
+    torch.nn.init.normal_(vit.heads.head.weight, std=0.02)
+    res_vit = ls.attribute_paths(vit, x, xp, compute_strongest_path=False)
+    assert res_vit.all_cuts_conserved
+    assert abs(res_vit.logit_delta) > 1e-5
+    assert res_vit.max_cut_abs_error < 1e-12
+    assert res_vit.uses_numerical_integration is True
+    assert res_vit.quadrature_mode == "adaptive"
+    assert res_vit.quadrature_points_used == 16
+    assert len(res_vit.quadrature_history) == 1
+
+
+def test_adaptive_vs_fixed_gauss_legendre_quadrature_escalation():
+    """Verify adaptive quadrature escalates 16 -> 32 -> 64 when 16 fails, while fixed stays fixed."""
+    torch.manual_seed(41)
+
+    class SteepSoftmaxNet(nn.Module):
+        """High-curvature softmax + LayerNorm model where low-order quadrature fails strict 1e-9 tol."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(8, 8)
+            self.ln = nn.LayerNorm(8)
+            self.head = nn.Linear(8, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.proj(x) * 14.0
+            p = torch.softmax(h, dim=-1)
+            return self.head(self.ln(p * 10.0))
+
+    net = SteepSoftmaxNet().eval()
+    x = torch.randn(1, 8)
+    xp = x + 1.8 * torch.randn_like(x)
+
+    # Fixed 16 fails strict 1e-9 conservation on this high-curvature pair
+    fixed16 = ls.attribute_paths(net, x, xp, quadrature_points=16, compute_strongest_path=False)
+    assert fixed16.uses_numerical_integration is True
+    assert fixed16.quadrature_mode == "fixed"
+    assert fixed16.quadrature_points_used == 16
+    assert len(fixed16.quadrature_history) == 1
+    assert not fixed16.all_cuts_conserved
+
+    # Adaptive (default 16 -> 32 -> 64) automatically escalates and converges without modifying residuals
+    adapt = ls.attribute_paths(net, x, xp, compute_strongest_path=False)
+    assert adapt.uses_numerical_integration is True
+    assert adapt.quadrature_mode == "adaptive"
+    assert len(adapt.quadrature_history) >= 2
+    assert adapt.quadrature_history[0].n_points == 16
+    assert not adapt.quadrature_history[0].all_cuts_conserved
+    assert adapt.quadrature_points_used in (32, 64)
+    assert adapt.all_cuts_conserved
+    assert adapt.max_cut_abs_error <= adapt.atol + adapt.rtol * abs(adapt.logit_delta)
+    assert adapt.max_cut_rel_error == max(c.rel_error for c in adapt.cut_checks)
+    d = adapt.to_dict()
+    assert d["quadrature_mode"] == "adaptive"
+    assert d["quadrature_points_used"] == adapt.quadrature_points_used
+    assert len(d["quadrature_history"]) == len(adapt.quadrature_history)
+
+    # Purely exact model must report exact mode with zero quadrature retries
+    exact_net = nn.Sequential(nn.Linear(8, 6), nn.ReLU(), nn.Linear(6, 4)).eval()
+    res_ex = ls.attribute_paths(exact_net, x, xp, compute_strongest_path=False)
+    assert res_ex.uses_numerical_integration is False
+    assert res_ex.quadrature_mode == "exact"
+    assert res_ex.quadrature_points_used is None
+    assert res_ex.quadrature_history == []
+    assert res_ex.all_cuts_conserved

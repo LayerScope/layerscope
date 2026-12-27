@@ -56,10 +56,14 @@ def test_wheel_build_contains_package_assets_and_cli_entry_point(tmp_path: Path)
     assert any(n.endswith("/entry_points.txt") for n in names)
     assert any(n.endswith("/LICENSE") for n in names)
 
-    # Clean up setuptools build/ artifact in repo root if created
+    # Clean up setuptools scratch directories without deleting build/candidate-wheels/
     build_dir = REPO_ROOT / "build"
     if build_dir.exists():
-        shutil.rmtree(build_dir)
+        for child in list(build_dir.iterdir()):
+            if child.name == "lib" or child.name.startswith("bdist."):
+                shutil.rmtree(child)
+        if not any(build_dir.iterdir()):
+            build_dir.rmdir()
 
 
 def test_layerscope_cli_commands_end_to_end(tmp_path: Path):

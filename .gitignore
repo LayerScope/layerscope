@@ -6,4 +6,10 @@ __pycache__/
 build/
 dist/*.egg-info/
 artifacts/
+paper/data/
+paper/*.aux
+paper/*.log
+paper/*.bbl
+paper/*.blg
+paper/*.out
 .DS_Store

@@ -1,17 +1,21 @@
 """Milestone 5: Conservation-checked path attribution over supported PyTorch FX graphs.
 
-Implements exact linearized-difference flow attribution generalizing ``dist/trace.js``
-from sequential CNNs to arbitrary directed acyclic graphs (including residual skip
-connections and concatenations) built from explicitly tested operations.
+Implements linearized-difference flow attribution generalizing ``dist/trace.js``
+from sequential CNNs to directed acyclic graphs (including residual skip
+connections, concatenations, and Transformer blocks) built from explicitly
+tested operations.
 
 Key guarantees:
-  1. Explicit support registry: every FX node is validated against supported ops;
-     unsupported ops (e.g. LayerNorm, MultiheadAttention, softmax, matmul, dynamic
-     control flow) produce a structured ``GraphSupportReport`` and raise
+  1. Explicit support registry: every FX node is validated against supported ops
+     and aliasing/shape-metadata rules; unsupported ops or dynamic data-dependent
+     control flow produce a structured ``GraphSupportReport`` and raise
      ``UnsupportedOperationError`` instead of silently approximating.
-  2. Exact conservation checks: verifies that signed edge contributions sum to the
-     measured target logit change ``Δz_k`` at EVERY complete s-t graph cut in
-     topological order.
+  2. Numerically verified cut conservation: distinguishes algebraically exact
+     rules (affine/linear, pooling, secant activations, MaxPool2d segment shares,
+     bilinear midpoint) from Gauss-Legendre straight-line path integration
+     (default 16 points) for smooth coupled operators (LayerNorm, softmax,
+     MultiheadAttention, division), and checks ``abs_error <= atol + rtol*|Δz_k|``
+     at every prefix cut of the traced topological order.
   3. Strongest scalar path search: computes the exact highest-|contribution| scalar
      path matching ``dist/trace.js`` (including exact linear-segment MaxPool2d
      winner shares and ReLU secant slopes).
@@ -74,10 +78,13 @@ PATH_INTEGRAL_MODULES: tuple[type[nn.Module], ...] = (
 
 SUPPORTED_FUNCTIONS: dict[Any, str] = {
     operator.add: "add",
+    operator.iadd: "add",
     torch.add: "add",
     operator.sub: "sub",
+    operator.isub: "sub",
     torch.sub: "sub",
     operator.mul: "mul",
+    operator.imul: "mul",
     torch.mul: "mul",
     operator.truediv: "div",
     torch.div: "div",
@@ -129,12 +136,27 @@ SUPPORTED_METHODS: set[str] = {
     "permute",
     "transpose",
     "contiguous",
+    "expand",
     "mean",
     "sum",
 }
 
 METADATA_METHODS: set[str] = {"size", "dim", "numel"}
 METADATA_FUNCTIONS: set[Any] = {getattr, operator.getitem, len, int}
+SHAPE_CHECK_FUNCTIONS: set[Any] = {
+    torch._assert,
+    operator.eq,
+    operator.ne,
+    operator.lt,
+    operator.le,
+    operator.gt,
+    operator.ge,
+    operator.floordiv,
+}
+INPLACE_FUNCTIONS: set[Any] = {operator.iadd, operator.isub, operator.imul}
+VIEW_METHODS: set[str] = {"view", "reshape", "permute", "transpose", "expand", "contiguous", "flatten"}
+VIEW_FUNCTIONS: set[Any] = {torch.reshape, torch.flatten, operator.getitem}
+INPLACE_ACTIVATION_FUNCTIONS: set[Any] = {F.relu, torch.relu, F.leaky_relu, F.silu, F.elu}
 
 
 class _LayerScopeTracer(fx.Tracer):
@@ -284,9 +306,29 @@ class StrongestPath:
         }
 
 
+@dataclass(frozen=True)
+class QuadratureAttempt:
+    """Record of one Gauss-Legendre resolution attempted during path attribution."""
+
+    n_points: int
+    max_cut_abs_error: float
+    max_cut_rel_error: float
+    tolerance: float
+    all_cuts_conserved: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n_points": self.n_points,
+            "max_cut_abs_error": self.max_cut_abs_error,
+            "max_cut_rel_error": self.max_cut_rel_error,
+            "tolerance": self.tolerance,
+            "all_cuts_conserved": self.all_cuts_conserved,
+        }
+
+
 @dataclass
 class PathAttributionResult:
-    """Exact conservation-checked path attribution result for one paired input."""
+    """Conservation-checked path attribution result for one paired input."""
 
     model_name: str
     target_class: int
@@ -305,10 +347,15 @@ class PathAttributionResult:
     rtol: float
     atol: float
     strongest_path_skipped_reason: str | None = None
+    max_cut_rel_error: float = 0.0
+    uses_numerical_integration: bool = False
+    quadrature_mode: str = "exact"
+    quadrature_points_used: int | None = None
+    quadrature_history: list[QuadratureAttempt] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": "1.0",
+            "schema_version": "1.1",
             "model_name": self.model_name,
             "target_class": self.target_class,
             "target_label": self.target_label,
@@ -317,8 +364,13 @@ class PathAttributionResult:
             "logit_delta": self.logit_delta,
             "all_cuts_conserved": self.all_cuts_conserved,
             "max_cut_abs_error": self.max_cut_abs_error,
+            "max_cut_rel_error": self.max_cut_rel_error,
             "rtol": self.rtol,
             "atol": self.atol,
+            "uses_numerical_integration": self.uses_numerical_integration,
+            "quadrature_mode": self.quadrature_mode,
+            "quadrature_points_used": self.quadrature_points_used,
+            "quadrature_history": [a.to_dict() for a in self.quadrature_history],
             "cut_checks": [c.to_dict() for c in self.cut_checks],
             "edge_contributions": [
                 {"from": u, "to": v, "contribution": val}
@@ -353,7 +405,74 @@ class PathAttributionResult:
 # Graph tracing and explicit support inspection
 # ---------------------------------------------------------------------------
 
-def _classify_node(node: fx.Node, modules: dict[str, nn.Module]) -> GraphOpInfo:
+def _collect_all_fx_node_args(node: fx.Node) -> list[fx.Node]:
+    found: list[fx.Node] = []
+
+    def _visit(x: Any) -> None:
+        if isinstance(x, fx.Node):
+            found.append(x)
+        elif isinstance(x, (tuple, list)):
+            for item in x:
+                _visit(item)
+        elif isinstance(x, dict):
+            for item in x.values():
+                _visit(item)
+
+    _visit(node.args)
+    _visit(node.kwargs)
+    return found
+
+
+def _is_view_op(node: fx.Node) -> bool:
+    if node.op == "call_method" and str(node.target) in VIEW_METHODS:
+        return True
+    if node.op == "call_function" and node.target in VIEW_FUNCTIONS:
+        return True
+    return False
+
+
+def _find_aliased_later_users(
+    mutated: fx.Node,
+    mutation_node: fx.Node,
+    order: dict[str, int],
+) -> list[str]:
+    """Return names of downstream nodes that read ``mutated`` (or a view ancestor) after ``mutation_node``."""
+    mut_pos = order[mutation_node.name]
+    later: list[str] = []
+    seen_targets: set[str] = set()
+    cur: fx.Node | None = mutated
+    while cur is not None and cur.name not in seen_targets:
+        seen_targets.add(cur.name)
+        for user in cur.users:
+            if user is not mutation_node and order[user.name] > mut_pos:
+                later.append(user.name)
+        if _is_view_op(cur) and cur.args and isinstance(cur.args[0], fx.Node):
+            cur = cur.args[0]
+        else:
+            cur = None
+    return sorted(set(later))
+
+
+def _has_functional_inplace(node: fx.Node) -> bool:
+    if node.target not in INPLACE_ACTIVATION_FUNCTIONS:
+        return False
+    if node.kwargs.get("inplace", False) is True:
+        return True
+    if node.target is F.relu and len(node.args) >= 2 and node.args[1] is True:
+        return True
+    if node.target in (F.leaky_relu, F.elu) and len(node.args) >= 3 and node.args[2] is True:
+        return True
+    if node.target is F.silu and len(node.args) >= 2 and node.args[1] is True:
+        return True
+    return False
+
+
+def _classify_node(
+    node: fx.Node,
+    modules: dict[str, nn.Module],
+    shape_meta_nodes: set[str],
+    order: dict[str, int],
+) -> GraphOpInfo:
     if node.op in ("placeholder", "output", "get_attr"):
         return GraphOpInfo(node.name, node.op, node.op, True)
 
@@ -365,22 +484,66 @@ def _classify_node(node: fx.Node, modules: dict[str, nn.Module]) -> GraphOpInfo:
                 return GraphOpInfo(
                     node.name, node.op, mod_type, False, "MaxPool2d(return_indices=True) is unsupported."
                 )
+            if getattr(mod, "inplace", False) is True and node.args and isinstance(node.args[0], fx.Node):
+                later = _find_aliased_later_users(node.args[0], node, order)
+                if later:
+                    return GraphOpInfo(
+                        node.name,
+                        node.op,
+                        mod_type,
+                        False,
+                        f"Aliased in-place mutation on {node.args[0].name!r} (still read later by {later}) "
+                        "cannot be safely converted to out-of-place without altering model semantics.",
+                    )
             return GraphOpInfo(node.name, node.op, mod_type, True)
         return GraphOpInfo(
             node.name,
             node.op,
             mod_type,
             False,
-            f"No exact conservation rule registered for module {mod_type}.",
+            f"No conservation rule registered for module {mod_type}.",
         )
 
     if node.op == "call_function":
         fn = node.target
         fn_name = getattr(fn, "__name__", str(fn))
+        if fn in SHAPE_CHECK_FUNCTIONS:
+            arg_nodes = _collect_all_fx_node_args(node)
+            non_meta = [a.name for a in arg_nodes if a.name not in shape_meta_nodes]
+            if non_meta:
+                return GraphOpInfo(
+                    node.name,
+                    node.op,
+                    fn_name,
+                    False,
+                    f"Function {fn_name} operates on tensor value(s) {non_meta} rather than static shape metadata.",
+                )
+            shape_meta_nodes.add(node.name)
+            return GraphOpInfo(node.name, node.op, fn_name, True)
         if fn in METADATA_FUNCTIONS:
+            if fn in (len, int):
+                shape_meta_nodes.add(node.name)
+            elif fn is getattr and len(node.args) >= 2 and node.args[1] in ("shape", "ndim", "dtype", "device"):
+                shape_meta_nodes.add(node.name)
+            elif fn is operator.getitem and node.args and isinstance(node.args[0], fx.Node):
+                if node.args[0].name in shape_meta_nodes:
+                    shape_meta_nodes.add(node.name)
             return GraphOpInfo(node.name, node.op, fn_name, True)
         if fn in SUPPORTED_FUNCTIONS:
             kind = SUPPORTED_FUNCTIONS[fn]
+            if (fn in INPLACE_FUNCTIONS or _has_functional_inplace(node)) and node.args and isinstance(
+                node.args[0], fx.Node
+            ):
+                later = _find_aliased_later_users(node.args[0], node, order)
+                if later:
+                    return GraphOpInfo(
+                        node.name,
+                        node.op,
+                        fn_name,
+                        False,
+                        f"Aliased in-place mutation on {node.args[0].name!r} (still read later by {later}) "
+                        "cannot be safely converted to out-of-place without altering model semantics.",
+                    )
             return GraphOpInfo(node.name, node.op, kind, True)
         return GraphOpInfo(
             node.name,
@@ -393,6 +556,7 @@ def _classify_node(node: fx.Node, modules: dict[str, nn.Module]) -> GraphOpInfo:
     if node.op == "call_method":
         meth = str(node.target)
         if meth in METADATA_METHODS:
+            shape_meta_nodes.add(node.name)
             return GraphOpInfo(node.name, node.op, meth, True)
         if meth in SUPPORTED_METHODS:
             return GraphOpInfo(node.name, node.op, meth, True)
@@ -429,7 +593,9 @@ def check_attribution_support(
         return report, None
 
     modules = dict(gm.named_modules())
-    ops = [_classify_node(node, modules) for node in gm.graph.nodes]
+    order = {node.name: idx for idx, node in enumerate(gm.graph.nodes)}
+    shape_meta_nodes: set[str] = set()
+    ops = [_classify_node(node, modules, shape_meta_nodes, order) for node in gm.graph.nodes]
     unsupported = [o for o in ops if not o.supported]
     report = GraphSupportReport(
         model_name=name,
@@ -732,12 +898,23 @@ def _collect_input_nodes(node: fx.Node, tensor_nodes: set[str]) -> list[fx.Node]
     return found
 
 
-def _clone_model_float64(model: nn.Module) -> nn.Module:
+def _clone_model_float64(model: nn.Module, *, disable_inplace: bool = True) -> nn.Module:
     import copy
 
     m64 = copy.deepcopy(model).to(device="cpu", dtype=torch.float64)
+    if disable_inplace:
+        for mod in m64.modules():
+            if hasattr(mod, "inplace") and getattr(mod, "inplace") is True:
+                mod.inplace = False
     m64.eval()
     return m64
+
+
+_NON_INPLACE_MAP: dict[Any, Any] = {
+    operator.iadd: operator.add,
+    operator.isub: operator.sub,
+    operator.imul: operator.mul,
+}
 
 
 def _exec_node(node: fx.Node, modules: dict[str, nn.Module], env: dict[str, Any], gm: fx.GraphModule) -> Any:
@@ -751,7 +928,26 @@ def _exec_node(node: fx.Node, modules: dict[str, nn.Module], env: dict[str, Any]
     if node.op == "call_module":
         return modules[str(node.target)](*args, **kwargs)
     if node.op == "call_function":
-        return node.target(*args, **kwargs)
+        if node.target in SHAPE_CHECK_FUNCTIONS:
+            # Runtime guard: shape-check ops must never execute on Tensor values
+            for v in list(args) + list(kwargs.values()):
+                if isinstance(v, torch.Tensor):
+                    raise ValueError(
+                        f"Shape-metadata function {getattr(node.target, '__name__', node.target)} "
+                        f"received a Tensor at runtime in node {node.name!r}."
+                    )
+        fn = _NON_INPLACE_MAP.get(node.target, node.target)
+        if fn in INPLACE_ACTIVATION_FUNCTIONS:
+            if kwargs.get("inplace", False) is True:
+                kwargs = dict(kwargs)
+                kwargs["inplace"] = False
+            if fn is F.relu and len(args) >= 2 and args[1] is True:
+                args = (args[0], False, *args[2:])
+            elif fn in (F.leaky_relu, F.elu) and len(args) >= 3 and args[2] is True:
+                args = (args[0], args[1], False, *args[3:])
+            elif fn is F.silu and len(args) >= 2 and args[1] is True:
+                args = (args[0], False, *args[2:])
+        return fn(*args, **kwargs)
     if node.op == "call_method":
         return getattr(args[0], str(node.target))(*args[1:], **kwargs)
     raise RuntimeError(f"Unexpected FX op {node.op}")
@@ -765,6 +961,7 @@ def _edge_adjoints(
     m_out: torch.Tensor,
     tensor_inputs: list[fx.Node],
     pool_cache: dict[str, Any],
+    quadrature_points: int = 16,
 ) -> list[torch.Tensor]:
     """Compute exact adjoint multiplier tensor for each tensor input of ``node``."""
     args_a = _resolve_args(node.args, env_a)
@@ -794,9 +991,9 @@ def _edge_adjoints(
             view_shape = [1, -1] + [1] * (a_in.ndim - 2)
             return [m_out * scale.reshape(view_shape)]
         if isinstance(mod, nn.TransformerEncoderLayer):
-            return [_transformer_encoder_layer_adjoint(mod, a_in, b_in, m_out, n_points=16)]
+            return [_transformer_encoder_layer_adjoint(mod, a_in, b_in, m_out, n_points=quadrature_points)]
         if isinstance(mod, nn.TransformerEncoder):
-            return [_transformer_encoder_adjoint(mod, a_in, b_in, m_out, n_points=16)]
+            return [_transformer_encoder_adjoint(mod, a_in, b_in, m_out, n_points=quadrature_points)]
         if isinstance(mod, PATH_INTEGRAL_MODULES):
             clean_ins = [env_a[t.name] for t in tensor_inputs]
             pert_ins = [env_b[t.name] for t in tensor_inputs]
@@ -818,7 +1015,7 @@ def _edge_adjoints(
                 call_kwargs = _sub(node.kwargs)
                 return mod(*call_args, **call_kwargs)
 
-            return _gauss_legendre_adjoints(_eval_mod, clean_ins, pert_ins, m_out, n_points=16)
+            return _gauss_legendre_adjoints(_eval_mod, clean_ins, pert_ins, m_out, n_points=quadrature_points)
         if isinstance(mod, nn.ReLU):
             slope = _unary_secant_slope(F.relu, a_in, b_in, is_relu=True, negative_slope=0.0)
             return [m_out * slope]
@@ -862,6 +1059,10 @@ def _edge_adjoints(
     if node.op == "call_function":
         fn = node.target
         if fn is operator.getitem:
+            src = env_a[tensor_inputs[0].name]
+            if isinstance(src, torch.Tensor):
+                idx = args_a[1]
+                return [_linear_adjoint(lambda z: z[idx], tuple(src.shape), m_out)]
             return [m_out.clone()]
         kind = SUPPORTED_FUNCTIONS.get(fn)
         if kind == "add":
@@ -887,13 +1088,13 @@ def _edge_adjoints(
             if len(tensor_inputs) == 2:
                 a0, b0 = env_a[tensor_inputs[0].name], env_b[tensor_inputs[0].name]
                 a1, b1 = env_a[tensor_inputs[1].name], env_b[tensor_inputs[1].name]
-                return _gauss_legendre_adjoints(lambda x, y: x / y, [a0, a1], [b0, b1], m_out, n_points=16)
+                return _gauss_legendre_adjoints(lambda x, y: x / y, [a0, a1], [b0, b1], m_out, n_points=quadrature_points)
             if isinstance(node.args[0], fx.Node) and node.args[0].name == tensor_inputs[0].name:
                 scalar = next(a for a in args_a if not isinstance(a, torch.Tensor))
                 return [m_out / float(scalar)]
             scalar = float(args_a[0])
             a0, b0 = env_a[tensor_inputs[0].name], env_b[tensor_inputs[0].name]
-            return _gauss_legendre_adjoints(lambda x: scalar / x, [a0], [b0], m_out, n_points=16)
+            return _gauss_legendre_adjoints(lambda x: scalar / x, [a0], [b0], m_out, n_points=quadrature_points)
         if kind in ("matmul", "bmm"):
             a0, b0 = env_a[tensor_inputs[0].name], env_b[tensor_inputs[0].name]
             a1, b1 = env_a[tensor_inputs[1].name], env_b[tensor_inputs[1].name]
@@ -917,7 +1118,7 @@ def _edge_adjoints(
 
                 return fn(*_sub(node.args), **_sub(node.kwargs))
 
-            return _gauss_legendre_adjoints(_eval_fn, clean_ins, pert_ins, m_out, n_points=16)
+            return _gauss_legendre_adjoints(_eval_fn, clean_ins, pert_ins, m_out, n_points=quadrature_points)
         if kind == "relu":
             a_in, b_in = env_a[tensor_inputs[0].name], env_b[tensor_inputs[0].name]
             return [m_out * _unary_secant_slope(F.relu, a_in, b_in, is_relu=True)]
@@ -976,6 +1177,9 @@ def _edge_adjoints(
         b_in = env_b[tensor_inputs[0].name]
         if meth in ("flatten", "reshape", "view", "contiguous"):
             return [m_out.reshape(a_in.shape)]
+        if meth == "expand":
+            extra = args_a[1:]
+            return [_linear_adjoint(lambda z: z.expand(*extra), tuple(a_in.shape), m_out)]
         if meth == "permute":
             dims = args_a[1] if (len(args_a) == 2 and isinstance(args_a[1], (tuple, list))) else args_a[1:]
             inv = [0] * len(dims)
@@ -1000,7 +1204,7 @@ def _edge_adjoints(
             if len(tensor_inputs) == 2:
                 a0, b0 = env_a[tensor_inputs[0].name], env_b[tensor_inputs[0].name]
                 a1, b1 = env_a[tensor_inputs[1].name], env_b[tensor_inputs[1].name]
-                return _gauss_legendre_adjoints(lambda x, y: x / y, [a0, a1], [b0, b1], m_out, n_points=16)
+                return _gauss_legendre_adjoints(lambda x, y: x / y, [a0, a1], [b0, b1], m_out, n_points=quadrature_points)
             return [m_out / float(args_a[1])]
         if meth in ("matmul", "bmm"):
             a0, b0 = env_a[tensor_inputs[0].name], env_b[tensor_inputs[0].name]
@@ -1010,7 +1214,7 @@ def _edge_adjoints(
         if meth == "softmax":
             extra = args_a[1:]
             return _gauss_legendre_adjoints(
-                lambda z: z.softmax(*extra, **kwargs_a), [a_in], [b_in], m_out, n_points=16
+                lambda z: z.softmax(*extra, **kwargs_a), [a_in], [b_in], m_out, n_points=quadrature_points
             )
         if meth == "relu":
             return [m_out * _unary_secant_slope(F.relu, a_in, b_in, is_relu=True)]
@@ -1323,6 +1527,64 @@ def _compute_strongest_scalar_path(
 # Public path attribution API
 # ---------------------------------------------------------------------------
 
+def _node_uses_numerical_quadrature(
+    node: fx.Node,
+    modules: dict[str, nn.Module],
+    tensor_inputs: list[fx.Node],
+) -> bool:
+    """Return True if ``node`` relies on Gauss-Legendre numerical path integration."""
+    if node.op == "call_module":
+        return isinstance(modules[str(node.target)], PATH_INTEGRAL_MODULES)
+    if node.op == "call_function":
+        kind = SUPPORTED_FUNCTIONS.get(node.target)
+        if kind in ("softmax", "layer_norm", "sdpa"):
+            return True
+        if kind == "div":
+            if len(tensor_inputs) >= 2:
+                return True
+            if len(tensor_inputs) == 1:
+                # scalar / tensor uses numerical integration; tensor / scalar is exact linear
+                return not (isinstance(node.args[0], fx.Node) and node.args[0].name == tensor_inputs[0].name)
+        return False
+    if node.op == "call_method":
+        meth = str(node.target)
+        if meth == "softmax":
+            return True
+        if meth == "div" and len(tensor_inputs) >= 2:
+            return True
+    return False
+
+
+def _resolve_quadrature_plan(
+    quadrature_points: int | None,
+    adaptive_quadrature: bool | None,
+    quadrature_schedule: Sequence[int],
+) -> tuple[str, list[int]]:
+    """Resolve quadrature mode ('fixed' or 'adaptive') and ordered list of n_points to try."""
+    sched: list[int] = []
+    for p in quadrature_schedule:
+        ip = int(p)
+        if ip < 1:
+            raise ValueError(f"quadrature_schedule values must be >= 1, got {p!r}.")
+        if ip not in sched:
+            sched.append(ip)
+    if not sched:
+        raise ValueError("quadrature_schedule must be non-empty.")
+
+    if quadrature_points is not None:
+        qp = int(quadrature_points)
+        if qp < 1:
+            raise ValueError(f"quadrature_points must be >= 1, got {quadrature_points!r}.")
+        if adaptive_quadrature is True:
+            plan = [qp] + [p for p in sched if p > qp]
+            return ("adaptive" if len(plan) > 1 else "fixed"), plan
+        return "fixed", [qp]
+
+    if adaptive_quadrature is False:
+        return "fixed", [sched[0]]
+    return ("adaptive" if len(sched) > 1 else "fixed"), sched
+
+
 def attribute_paths(
     model: nn.Module,
     clean: torch.Tensor,
@@ -1334,16 +1596,33 @@ def attribute_paths(
     model_name: str | None = None,
     compute_strongest_path: bool = True,
     max_scalar_edges: int = 250_000,
+    quadrature_points: int | None = None,
+    adaptive_quadrature: bool | None = None,
+    quadrature_schedule: Sequence[int] = (16, 32, 64),
     rtol: float = 1e-9,
     atol: float = 1e-9,
 ) -> PathAttributionResult:
-    """Run exact conservation-checked path attribution from input to a target logit.
+    """Run conservation-checked path attribution from input to a target logit.
 
     Raises ``UnsupportedOperationError`` with a structured ``GraphSupportReport``
-    if the model cannot be symbolically traced or contains unsupported operations.
-    Verifies exact conservation across EVERY complete s-t cut of the graph.
+    if the model cannot be symbolically traced, performs aliased in-place
+    mutations, or contains unsupported operations. Uses algebraically exact
+    rules for affine, pooling, secant, and bilinear operations and
+    Gauss-Legendre straight-line path integration for smooth coupled operators
+    (LayerNorm, softmax, MultiheadAttention, tensor division).
+
+    By default (``quadrature_points=None``, ``adaptive_quadrature=None``),
+    models containing numerical-integration operations use adaptive quadrature
+    starting at 16 points and automatically retrying with 32, then 64 points
+    (``quadrature_schedule=(16, 32, 64)``) if any prefix cut exceeds
+    ``atol + rtol * |delta_z|`` (default ``1e-9``). Pass an explicit integer
+    ``quadrature_points`` (e.g. ``16`` or ``32``) to run fixed-resolution
+    quadrature. Residuals are never artificially redistributed.
     """
     ensure_eval_mode(model)
+    plan_mode, plan_points = _resolve_quadrature_plan(
+        quadrature_points, adaptive_quadrature, quadrature_schedule
+    )
     if clean.shape != perturbed.shape or clean.ndim < 2 or clean.shape[0] != 1:
         raise ValueError("Expected a matched pair with batch size 1.")
 
@@ -1351,8 +1630,10 @@ def attribute_paths(
     if not report.supported or gm_orig is None:
         raise UnsupportedOperationError(report)
 
-    # Execute attribution in float64 for exact machine-precision conservation checks
-    m64 = _clone_model_float64(model)
+    # Execute attribution in float64 for numerically verified conservation checks.
+    # Keep an unmodified float64 clone to verify exact forward equivalence against eager execution.
+    m64_eager = _clone_model_float64(model, disable_inplace=False)
+    m64 = _clone_model_float64(model, disable_inplace=True)
     _, gm = check_attribution_support(m64, model_name=model_name)
     assert gm is not None
     modules = dict(gm.named_modules())
@@ -1406,6 +1687,38 @@ def attribute_paths(
     if logits_a.ndim != 2 or logits_a.shape[0] != 1 or logits_a.shape[1] < 2:
         raise ValueError(f"Expected logits shape [1, classes>=2], got {tuple(logits_a.shape)}.")
 
+    # Verify exact forward equivalence between the traced out-of-place graph and unmodified eager execution
+    with torch.no_grad():
+        eager_a = m64_eager(x_a.clone())
+        eager_b = m64_eager(x_b.clone())
+        if isinstance(eager_a, tuple):
+            eager_a = eager_a[0]
+        if isinstance(eager_b, tuple):
+            eager_b = eager_b[0]
+        fwd_diff_a = float((logits_a - eager_a).abs().max().item())
+        fwd_diff_b = float((logits_b - eager_b).abs().max().item())
+        fwd_scale = max(float(eager_a.abs().max().item()), float(eager_b.abs().max().item()), 1.0)
+        if max(fwd_diff_a, fwd_diff_b) > 1e-8 * fwd_scale:
+            mismatch_op = GraphOpInfo(
+                node_name=output_node.name,
+                fx_op="forward_equivalence",
+                op_kind="aliased_or_trace_mismatch",
+                supported=False,
+                reason=(
+                    f"Traced out-of-place FX execution diverged from unmodified eager forward "
+                    f"(max abs diff clean={fwd_diff_a:.3e}, perturbed={fwd_diff_b:.3e}), "
+                    "indicating an aliased in-place mutation (e.g. aliased +=) or FX tracing discrepancy."
+                ),
+            )
+            bad_report = GraphSupportReport(
+                model_name=report.model_name,
+                supported=False,
+                ops=list(report.ops) + [mismatch_op],
+                unsupported_ops=[mismatch_op],
+                trace_error=None,
+            )
+            raise UnsupportedOperationError(bad_report)
+
     n_classes = int(logits_a.shape[1])
     if target_class is None:
         target_class = int(logits_b[0].argmax().item())
@@ -1428,66 +1741,114 @@ def attribute_paths(
     active_nodes = [n for n in tensor_nodes if n.name in reachable_back]
     active_set = {n.name for n in active_nodes}
 
-    # Backward exact adjoint propagation
+    # Backward adjoint propagation (with adaptive quadrature retry if numerical integration is present)
     def _as_tensor(val: Any) -> torch.Tensor:
         return val[0] if isinstance(val, tuple) else val
 
-    mult: dict[str, torch.Tensor] = {
-        n.name: torch.zeros_like(_as_tensor(env_a[n.name])) for n in active_nodes
-    }
-    mult[output_node.name][0, target_class] = 1.0
-
-    # Aggregate parallel edges (u -> v) by edge index so every distinct graph edge is tracked
-    edge_list: list[tuple[str, str, int, float]] = []
-    edge_contributions: dict[tuple[str, str], float] = {}
-    pool_cache: dict[str, Any] = {}
-
-    for node in reversed(active_nodes):
-        if node.op == "placeholder":
-            continue
-        t_ins = [src for src in tensor_inputs_map[node.name] if src.name in active_set]
-        if not t_ins:
-            continue
-        adjoints = _edge_adjoints(node, modules, env_a, env_b, mult[node.name], t_ins, pool_cache)
-        for arg_idx, (src_node, m_edge) in enumerate(zip(t_ins, adjoints)):
-            mult[src_node.name] = mult[src_node.name] + m_edge
-            delta_src = _as_tensor(env_b[src_node.name]) - _as_tensor(env_a[src_node.name])
-            contrib = float((m_edge * delta_src).sum().item())
-            edge_list.append((src_node.name, node.name, arg_idx, contrib))
-            pair_key = (src_node.name, node.name)
-            edge_contributions[pair_key] = edge_contributions.get(pair_key, 0.0) + contrib
-
-    # Check conservation at EVERY complete topological s-t cut C_k (k = 0 .. M-1)
-    cut_checks: list[CutConservationCheck] = []
-    max_abs_err = 0.0
-    all_conserved = True
-    prefix: set[str] = set()
-    for cut_idx, node in enumerate(active_nodes[:-1]):
-        prefix.add(node.name)
-        crossing = [(u, v, val) for (u, v, _ai, val) in edge_list if u in prefix and v not in prefix]
-        cut_sum = float(sum(val for _, _, val in crossing))
-        abs_err = abs(cut_sum - logit_delta)
-        rel_err = abs_err / max(abs(logit_delta), 1e-30)
-        ok = abs_err <= atol + rtol * abs(logit_delta)
-        if not ok:
-            all_conserved = False
-        max_abs_err = max(max_abs_err, abs_err)
-        cut_checks.append(
-            CutConservationCheck(
-                cut_index=cut_idx,
-                prefix_last_node=node.name,
-                cut_edges=[(u, v) for u, v, _ in crossing],
-                sum_contribution=cut_sum,
-                logit_delta=logit_delta,
-                abs_error=abs_err,
-                rel_error=rel_err,
-                conserved=ok,
-            )
+    uses_num_quad = any(
+        _node_uses_numerical_quadrature(
+            n, modules, [src for src in tensor_inputs_map[n.name] if src.name in active_set]
         )
+        for n in active_nodes
+        if n.op != "placeholder"
+    )
+    effective_mode = plan_mode if uses_num_quad else "exact"
+    attempt_points = plan_points if uses_num_quad else [plan_points[0]]
+    tol_bound = atol + rtol * abs(logit_delta)
+
+    quad_history: list[QuadratureAttempt] = []
+    final_mult: dict[str, torch.Tensor] = {}
+    final_edge_contributions: dict[tuple[str, str], float] = {}
+    final_pool_cache: dict[str, Any] = {}
+    final_cut_checks: list[CutConservationCheck] = []
+    final_max_abs_err = 0.0
+    final_max_rel_err = 0.0
+    final_all_conserved = True
+    points_used: int | None = None
+
+    for n_pts in attempt_points:
+        mult: dict[str, torch.Tensor] = {
+            n.name: torch.zeros_like(_as_tensor(env_a[n.name])) for n in active_nodes
+        }
+        mult[output_node.name][0, target_class] = 1.0
+
+        edge_list: list[tuple[str, str, int, float]] = []
+        edge_contributions: dict[tuple[str, str], float] = {}
+        pool_cache: dict[str, Any] = {}
+
+        for node in reversed(active_nodes):
+            if node.op == "placeholder":
+                continue
+            t_ins = [src for src in tensor_inputs_map[node.name] if src.name in active_set]
+            if not t_ins:
+                continue
+            adjoints = _edge_adjoints(
+                node, modules, env_a, env_b, mult[node.name], t_ins, pool_cache, quadrature_points=n_pts
+            )
+            for arg_idx, (src_node, m_edge) in enumerate(zip(t_ins, adjoints)):
+                mult[src_node.name] = mult[src_node.name] + m_edge
+                delta_src = _as_tensor(env_b[src_node.name]) - _as_tensor(env_a[src_node.name])
+                contrib = float((m_edge * delta_src).sum().item())
+                edge_list.append((src_node.name, node.name, arg_idx, contrib))
+                pair_key = (src_node.name, node.name)
+                edge_contributions[pair_key] = edge_contributions.get(pair_key, 0.0) + contrib
+
+        # Check conservation at every prefix cut of the traced topological order
+        cut_checks: list[CutConservationCheck] = []
+        max_abs_err = 0.0
+        max_rel_err = 0.0
+        all_conserved = True
+        prefix: set[str] = set()
+        for cut_idx, node in enumerate(active_nodes[:-1]):
+            prefix.add(node.name)
+            crossing = [(u, v, val) for (u, v, _ai, val) in edge_list if u in prefix and v not in prefix]
+            cut_sum = float(sum(val for _, _, val in crossing))
+            abs_err = abs(cut_sum - logit_delta)
+            rel_err = abs_err / max(abs(logit_delta), 1e-30)
+            ok = abs_err <= tol_bound
+            if not ok:
+                all_conserved = False
+            max_abs_err = max(max_abs_err, abs_err)
+            max_rel_err = max(max_rel_err, rel_err)
+            cut_checks.append(
+                CutConservationCheck(
+                    cut_index=cut_idx,
+                    prefix_last_node=node.name,
+                    cut_edges=[(u, v) for u, v, _ in crossing],
+                    sum_contribution=cut_sum,
+                    logit_delta=logit_delta,
+                    abs_error=abs_err,
+                    rel_error=rel_err,
+                    conserved=ok,
+                )
+            )
+
+        if uses_num_quad:
+            quad_history.append(
+                QuadratureAttempt(
+                    n_points=n_pts,
+                    max_cut_abs_error=max_abs_err,
+                    max_cut_rel_error=max_rel_err,
+                    tolerance=tol_bound,
+                    all_cuts_conserved=all_conserved,
+                )
+            )
+            points_used = n_pts
+
+        final_mult = mult
+        final_edge_contributions = edge_contributions
+        final_pool_cache = pool_cache
+        final_cut_checks = cut_checks
+        final_max_abs_err = max_abs_err
+        final_max_rel_err = max_rel_err
+        final_all_conserved = all_conserved
+
+        if all_conserved:
+            break
 
     # Node-level signed attributions m_u * Δu
     node_attributions = {
-        n.name: (mult[n.name] * (_as_tensor(env_b[n.name]) - _as_tensor(env_a[n.name])))[0].numpy()
+        n.name: (final_mult[n.name] * (_as_tensor(env_b[n.name]) - _as_tensor(env_a[n.name])))[0].detach().numpy()
         for n in active_nodes
     }
     input_attr = node_attributions[input_node.name]
@@ -1501,7 +1862,7 @@ def attribute_paths(
             env_a,
             env_b,
             {n.name: [s for s in tensor_inputs_map[n.name] if s.name in active_set] for n in active_nodes},
-            pool_cache,
+            final_pool_cache,
             output_node,
             target_class,
             max_scalar_edges=max_scalar_edges,
@@ -1515,10 +1876,10 @@ def attribute_paths(
         clean_logit=clean_logit,
         perturbed_logit=pert_logit,
         logit_delta=logit_delta,
-        all_cuts_conserved=all_conserved,
-        max_cut_abs_error=max_abs_err,
-        cut_checks=cut_checks,
-        edge_contributions=edge_contributions,
+        all_cuts_conserved=final_all_conserved,
+        max_cut_abs_error=final_max_abs_err,
+        cut_checks=final_cut_checks,
+        edge_contributions=final_edge_contributions,
         node_attributions=node_attributions,
         input_attribution=input_attr,
         strongest_path=strongest,
@@ -1526,4 +1887,9 @@ def attribute_paths(
         rtol=rtol,
         atol=atol,
         strongest_path_skipped_reason=skip_reason,
+        max_cut_rel_error=final_max_rel_err,
+        uses_numerical_integration=uses_num_quad,
+        quadrature_mode=effective_mode,
+        quadrature_points_used=points_used,
+        quadrature_history=quad_history,
     )

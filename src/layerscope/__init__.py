@@ -9,6 +9,7 @@ from .attribution import (
     GraphSupportReport,
     PathAttributionResult,
     PathStep,
+    QuadratureAttempt,
     StrongestPath,
     UnsupportedOperationError,
     attribute_paths,
@@ -80,7 +81,7 @@ from .types import (
     SiteSpec,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "__version__",
@@ -109,6 +110,7 @@ __all__ = [
     "PathAttributionResult",
     "PathStep",
     "Prediction",
+    "QuadratureAttempt",
     "RatioResult",
     "SUPPORTED_FUNCTIONS",
     "SUPPORTED_METHODS",

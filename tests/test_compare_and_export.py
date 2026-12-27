@@ -140,8 +140,13 @@ class FailingModel(nn.Module):
 
 def test_package_not_shadowed_by_dist_script():
     pkg_path = Path(ls.__file__).resolve()
-    assert pkg_path.parts[-3:] == ("src", "layerscope", "__init__.py")
-    assert (REPO_ROOT / "dist" / "layerscope.py").is_file()
+    dist_script = (REPO_ROOT / "dist" / "layerscope.py").resolve()
+    assert dist_script.is_file()
+    assert hasattr(ls, "__path__"), "layerscope should import as a package, not a single-file script"
+    assert pkg_path.name == "__init__.py"
+    assert pkg_path != dist_script
+    for attr in ("compare", "evaluate", "evaluate_neurons", "attribute_paths", "export_pair"):
+        assert hasattr(ls, attr), f"Expected public API symbol {attr!r} on layerscope package"
 
 
 def test_identical_inputs_zero_distances_and_undefined_ratio(tmp_path: Path):

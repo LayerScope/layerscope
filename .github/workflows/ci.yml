@@ -42,3 +42,28 @@ jobs:
         run: |
           layerscope --version
           layerscope info
+
+      - name: Build wheel and verify installed wheel outside checkout
+        run: |
+          mkdir -p build/wheels
+          python -m pip wheel --no-deps . --wheel-dir build/wheels
+          python -m venv /tmp/ls-wheel-env
+          unset PYTHONPATH
+          /tmp/ls-wheel-env/bin/python -m pip install --upgrade pip
+          /tmp/ls-wheel-env/bin/python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch>=2.0" "numpy>=1.24" "pytest>=7.4"
+          /tmp/ls-wheel-env/bin/python -m pip install --no-deps build/wheels/layerscope-*.whl
+          /tmp/ls-wheel-env/bin/layerscope --version
+          /tmp/ls-wheel-env/bin/layerscope info
+          (cd /tmp && /tmp/ls-wheel-env/bin/python -c "import torch, torch.nn as nn, layerscope as ls
+          assert 'site-packages' in ls.__file__
+          m = nn.Sequential(nn.Linear(4, 4), nn.ReLU(inplace=True), nn.Linear(4, 3)).eval()
+          x = torch.randn(1, 4); xp = x + 0.1
+          r = ls.compare(m, x, xp, layers=['0', '2'])
+          r.export_json('/tmp/wheel_run.json')
+          st = ls.evaluate(m, [ls.PairedBatch([0], x, {'a': xp, 'b': x + 0.02}, labels=[0])], layers=['0', '2'])
+          assert st.plot_layers(metric='linf').to_svg().startswith('<svg ')
+          assert '<html' in st.to_html('/tmp/wheel_report.html').read_text(encoding='utf-8').lower()
+          tr = ls.attribute_paths(m, x, xp, compute_strongest_path=False)
+          assert tr.all_cuts_conserved and tr.max_cut_abs_error < 1e-12
+          print('Wheel smoke test passed:', ls.__version__, ls.__file__)")
+          /tmp/ls-wheel-env/bin/pytest -q tests/test_compare_and_export.py tests/test_attribution.py tests/test_figures.py tests/test_neurons.py
