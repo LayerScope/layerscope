@@ -50,6 +50,8 @@ pdf = [
 ]
 dev = [
     "pytest>=7.4",
+    "setuptools>=68.0",
+    "wheel",
 ]
 
 [project.scripts]

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tomllib
 import zipfile
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
 
 import setuptools.build_meta as build_meta
 
@@ -17,12 +22,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_pyproject_metadata_and_license_present():
-    meta = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    proj = meta["project"]
-    assert proj["name"] == "layerscope"
-    assert proj["version"] == ls.__version__
-    assert proj["license"] == "MIT"
-    assert proj["scripts"]["layerscope"] == "layerscope.cli:main"
+    raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    if tomllib is not None:
+        meta = tomllib.loads(raw)
+        proj = meta["project"]
+        assert proj["name"] == "layerscope"
+        assert proj["version"] == ls.__version__
+        assert proj["license"] == "MIT"
+        assert proj["scripts"]["layerscope"] == "layerscope.cli:main"
+    else:
+        assert 'name = "layerscope"' in raw
+        assert f'version = "{ls.__version__}"' in raw
+        assert 'license = "MIT"' in raw
+        assert 'layerscope = "layerscope.cli:main"' in raw
+    assert importlib.metadata.version("layerscope") == ls.__version__
     assert (REPO_ROOT / "LICENSE").is_file()
 
 
